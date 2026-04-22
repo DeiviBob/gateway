@@ -1,0 +1,17 @@
+# Binary
+bin/
+tmp/
+
+# Environment — nunca commitear secrets
+.env
+
+# Coverage
+coverage.out
+coverage.html
+
+# Go
+*.exe
+*.testcoverage.out
+coverage.html
+tmp/
+bin/

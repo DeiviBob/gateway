@@ -1,0 +1,145 @@
+groups:
+  - name: gateway
+    interval: 15s
+    rules:
+
+      # ── Disponibilidad ────────────────────────────────────────────────────
+
+      - alert: GatewayNoActiveRoutes
+        expr: gateway_active_routes == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gateway has no active routes"
+          description: >
+            The gateway has zero active routes for more than 1 minute.
+            This means all traffic is returning 404. Check if the health
+            poller deactivated all services or if a migration failed.
+
+      - alert: GatewayDown
+        expr: up{job="gateway"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gateway is unreachable"
+          description: >
+            Prometheus cannot scrape the gateway metrics endpoint.
+            The gateway process may have crashed or the admin port is blocked.
+
+      # ── Circuit breakers ─────────────────────────────────────────────────
+
+      - alert: CircuitBreakerOpen
+        expr: gateway_circuit_breaker_state == 1
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Circuit breaker open for {{ $labels.service }}"
+          description: >
+            The circuit breaker for {{ $labels.service }} is OPEN.
+            The gateway is failing fast for this service — no upstream
+            calls are being made. Check the service health.
+
+      - alert: CircuitBreakerOpenLong
+        expr: gateway_circuit_breaker_state == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Circuit breaker has been open 5min for {{ $labels.service }}"
+          description: >
+            {{ $labels.service }} has been in OPEN state for more than 5 minutes.
+            Manual intervention may be required. Check service health and
+            consider increasing cb_cooldown_seconds or cb_max_failures.
+
+      # ── Error rate ───────────────────────────────────────────────────────
+
+      - alert: HighUpstreamErrorRate
+        expr: >
+          rate(gateway_upstream_errors_total[5m]) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High upstream error rate for {{ $labels.service }}"
+          description: >
+            {{ $labels.service }} is returning more than 5% errors over
+            the last 5 minutes. Current rate: {{ $value | humanize }} errors/sec.
+            Reason: {{ $labels.reason }}.
+
+      - alert: CriticalUpstreamErrorRate
+        expr: >
+          rate(gateway_upstream_errors_total[5m]) > 0.2
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Critical error rate for {{ $labels.service }}"
+          description: >
+            {{ $labels.service }} error rate exceeds 20% over 5 minutes.
+            Current rate: {{ $value | humanize }} errors/sec.
+
+      # ── Latencia ─────────────────────────────────────────────────────────
+
+      - alert: HighLatencyP99
+        expr: >
+          histogram_quantile(0.99,
+            rate(gateway_request_duration_ms_bucket[5m])
+          ) > 1000
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p99 latency above 1s for {{ $labels.service }}"
+          description: >
+            The p99 response time for {{ $labels.service }} has exceeded
+            1000ms for more than 3 minutes.
+            Current p99: {{ $value | humanize }}ms.
+
+      - alert: CriticalLatencyP99
+        expr: >
+          histogram_quantile(0.99,
+            rate(gateway_request_duration_ms_bucket[5m])
+          ) > 5000
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "p99 latency above 5s for {{ $labels.service }}"
+          description: >
+            The p99 response time for {{ $labels.service }} exceeds 5000ms.
+            Upstream may be hanging. Check timeout_ms config for this route.
+
+      # ── Rate limiting ────────────────────────────────────────────────────
+
+      - alert: HighRateLimitRejections
+        expr: >
+          rate(gateway_requests_total{status="429"}[5m]) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High rate limit rejections for {{ $labels.service }}"
+          description: >
+            {{ $labels.service }} is rejecting more than 10 requests/sec
+            due to rate limiting. A client may be abusing the API or
+            the rate limit is configured too low.
+
+      # ── Canary ───────────────────────────────────────────────────────────
+
+      - alert: CanaryHighErrorRate
+        expr: >
+          rate(gateway_upstream_errors_total[5m]) > 0.1
+          and on(service)
+          gateway_circuit_breaker_state == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Canary service {{ $labels.service }} has high errors"
+          description: >
+            {{ $labels.service }} is returning high errors during a canary
+            deployment. Consider rolling back by setting weight=0.
+
