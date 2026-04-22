@@ -4,14 +4,21 @@ tmp/
 
 # Environment — nunca commitear secrets
 .env
+.env.*
+!.env.example
 
 # Coverage
 coverage.out
 coverage.html
 
-# Go
+# Go build cache
 *.exe
-*.testcoverage.out
-coverage.html
-tmp/
-bin/
+*.test
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
