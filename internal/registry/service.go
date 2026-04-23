@@ -178,16 +178,16 @@ func (s *Service) saveRoutesFromSpec(ctx context.Context, serviceID string, req 
 func (s *Service) reloadRouteTable(ctx context.Context) error {
 	rows, err := s.db.Query(ctx, `
 		SELECT r.id, r.service_id, svc.name,
-				 r.path_pattern, r.upstream_url, r.allowed_methods,
-				 r.strip_prefix, r.auth_type, r.auth_scopes,
-				 r.rate_limit_rpm, r.timeout_ms, r.retry_count,
-				 svc.cb_max_failures, svc.cb_cooldown_seconds,
-				 r.weight, svc.api_version,
-				 svc.health_fail_threshold
+			r.path_pattern, r.upstream_url, r.upstream_urls, r.allowed_methods,
+			r.strip_prefix, r.auth_type, r.auth_scopes,
+			r.rate_limit_rpm, r.timeout_ms, r.retry_count,
+			svc.cb_max_failures, svc.cb_cooldown_seconds,
+			r.weight, svc.api_version,
+			svc.health_fail_threshold
 		FROM routes r
 		JOIN services svc ON svc.id = r.service_id
 		WHERE svc.is_active = true
-		ORDER BY length(r.path_pattern) DESC -- longer patterns first
+		ORDER BY length(r.path_pattern) DESC
 	`)
 	if err != nil {
 		return fmt.Errorf("query routes: %w", err)
@@ -200,7 +200,7 @@ func (s *Service) reloadRouteTable(ctx context.Context) error {
 		var authType string
 		err := rows.Scan(
 			&r.ID, &r.ServiceID, &r.ServiceName,
-			&r.PathPattern, &r.UpstreamURL, &r.AllowedMethods,
+			&r.PathPattern, &r.UpstreamURL, &r.UpstreamURLs, &r.AllowedMethods,
 			&r.StripPrefix, &authType, &r.Auth.Scopes,
 			&r.RateLimitRPM, &r.TimeoutMs, &r.RetryCount,
 			&r.CBMaxFailures, &r.CBCooldownSeconds,

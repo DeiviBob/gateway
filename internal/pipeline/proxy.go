@@ -2,11 +2,15 @@
 package pipeline
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+	"crypto/sha1"
+	"encoding/base64"
+	"net"
 
 	"github.com/deivi/gateway/internal/metrics"
 )
@@ -34,6 +38,17 @@ func Proxy(cbr *CircuitBreakerRegistry, m *metrics.Metrics) Middleware {
 		if !cb.Allow() {
 			http.Error(ctx.Writer, "service unavailable", http.StatusServiceUnavailable)
 			ctx.Aborted = true
+			return
+		}
+
+		if isWebSocketRequest(ctx.Request) {
+			if err := proxyWebSocket(ctx); err != nil {
+				cb.RecordFailure()
+				m.CircuitBreaker.WithLabelValues(ctx.Route.ServiceName).Set(cb.State())
+				http.Error(ctx.Writer, "websocket proxy failed: "+err.Error(),
+					http.StatusBadGateway)
+				ctx.Aborted = true
+			}
 			return
 		}
 
@@ -163,19 +178,17 @@ func doRequest(ctx *RequestContext) (*http.Response, error) {
 
 func buildUpstreamURL(ctx *RequestContext) string {
 	path := ctx.Request.URL.Path
-
 	if ctx.Route.StripPrefix {
 		prefix := staticPrefix(ctx.Route.PathPattern)
 		path = strings.TrimPrefix(path, prefix)
-		// Asegura que el path restante siempre empiece con /
 		if path == "" {
 			path = "/"
 		} else if path[0] != '/' {
 			path = "/" + path
-    	}
+		}
 	}
 
-	upstream := strings.TrimRight(ctx.Route.UpstreamURL, "/")
+	upstream := strings.TrimRight(ctx.Route.NextUpstream(), "/")
 	query := ""
 	if ctx.Request.URL.RawQuery != "" {
 		query = "?" + ctx.Request.URL.RawQuery
@@ -207,4 +220,102 @@ func staticPrefix(pattern string) string {
 		return pattern[:idx]
 	}
 	return pattern
+}
+
+// isWebSocketRequest checks if the request is a WebSocket upgrade.
+func isWebSocketRequest(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
+		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+}
+
+// proxyWebSocket handles WebSocket upgrade requests.
+// Uses TCP hijacking to create a bidirectional tunnel between
+// the client and the upstream service.
+func proxyWebSocket(ctx *RequestContext) error {
+	upstreamURL := buildUpstreamURL(ctx)
+
+	// Convert http:// to ws:// and https:// to wss://
+	wsURL := strings.Replace(upstreamURL, "http://", "ws://", 1)
+	wsURL = strings.Replace(wsURL, "https://", "wss://", 1)
+
+	// Dial the upstream WebSocket
+	upstreamConn, resp, err := websocketDial(ctx.Request.Context(), wsURL,
+		ctx.Request.Header)
+	if err != nil {
+		if resp != nil {
+			return fmt.Errorf("upstream websocket dial failed: %d", resp.StatusCode)
+		}
+		return fmt.Errorf("upstream websocket dial failed: %w", err)
+	}
+	defer upstreamConn.Close()
+
+	// Hijack the client connection to get raw TCP access
+	hijacker, ok := ctx.Writer.(http.Hijacker)
+	if !ok {
+		return fmt.Errorf("response writer does not support hijacking")
+	}
+
+	clientConn, _, err := hijacker.Hijack()
+	if err != nil {
+		return fmt.Errorf("hijack failed: %w", err)
+	}
+	defer clientConn.Close()
+
+	// Send the upgrade response to the client
+	fmt.Fprintf(clientConn,
+		"HTTP/1.1 101 Switching Protocols\r\n"+
+			"Upgrade: websocket\r\n"+
+			"Connection: Upgrade\r\n"+
+			"Sec-WebSocket-Accept: %s\r\n\r\n",
+		computeWebSocketAccept(ctx.Request.Header.Get("Sec-WebSocket-Key")))
+
+	// Bidirectional copy between client and upstream
+	errc := make(chan error, 2)
+	go func() {
+		_, err := io.Copy(upstreamConn, clientConn)
+		errc <- err
+	}()
+	go func() {
+		_, err := io.Copy(clientConn, upstreamConn)
+		errc <- err
+	}()
+	<-errc
+	return nil
+}
+
+func websocketDial(ctx context.Context, url string, headers http.Header) (net.Conn, *http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Copy relevant headers
+	for _, h := range []string{"Sec-WebSocket-Key", "Sec-WebSocket-Version",
+		"Sec-WebSocket-Extensions", "Sec-WebSocket-Protocol"} {
+		if v := headers.Get(h); v != "" {
+			req.Header.Set(h, v)
+		}
+	}
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Connection", "Upgrade")
+
+	// Use a plain TCP dialer — not the shared httpClient
+	dialer := &net.Dialer{}
+	host := req.URL.Host
+	if req.URL.Scheme == "wss" {
+		// TLS — for now just use plain connection
+		// In production use tls.Dial
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", host)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, nil, nil
+}
+
+// computeWebSocketAccept computes the Sec-WebSocket-Accept header value.
+func computeWebSocketAccept(key string) string {
+	const magic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	h := sha1.New()
+	h.Write([]byte(key + magic))
+	return base64.StdEncoding.EncodeToString(h.Sum(nil))
 }

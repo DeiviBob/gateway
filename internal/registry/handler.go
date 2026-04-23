@@ -259,3 +259,112 @@ func (h *Handler) UpdateWeight(w http.ResponseWriter, r *http.Request) {
 		"weight": req.Weight,
 	})
 }
+
+// UpdateRateLimit handles PATCH /gateway/routes/:id/rate-limit
+func (h *Handler) UpdateRateLimit(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if id == "" {
+		http.Error(w, "route id is required", http.StatusBadRequest)
+		return
+	}
+
+	var req struct {
+		RateLimitRPM int `json:"rate_limit_rpm"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	if req.RateLimitRPM < 0 {
+		http.Error(w, "rate_limit_rpm must be >= 0 (0 = disabled)",
+			http.StatusBadRequest)
+		return
+	}
+
+	result, err := h.svc.db.Exec(r.Context(), `
+		UPDATE routes SET rate_limit_rpm = $1 WHERE id = $2
+	`, req.RateLimitRPM, id)
+	if err != nil {
+		http.Error(w, "failed to update rate limit", http.StatusInternalServerError)
+		return
+	}
+
+	if result.RowsAffected() == 0 {
+		http.Error(w, "route not found", http.StatusNotFound)
+		return
+	}
+
+	if err := h.svc.reloadRouteTable(r.Context()); err != nil {
+		http.Error(w, "rate limit updated but reload failed",
+			http.StatusInternalServerError)
+		return
+	}
+
+	h.svc.log.Info("route rate limit updated",
+		slog.String("route_id", id),
+		slog.Int("rate_limit_rpm", req.RateLimitRPM),
+	)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"status":        "updated",
+		"rate_limit_rpm": req.RateLimitRPM,
+	})
+}
+
+// UpdateUpstreams handles PUT /gateway/routes/:id/upstreams
+func (h *Handler) UpdateUpstreams(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if id == "" {
+		http.Error(w, "route id is required", http.StatusBadRequest)
+		return
+	}
+
+	var req struct {
+		UpstreamURLs []string `json:"upstream_urls"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	if len(req.UpstreamURLs) == 0 {
+		http.Error(w, "upstream_urls cannot be empty", http.StatusBadRequest)
+		return
+	}
+
+	// Set primary upstream_url to first in list for backwards compat
+	result, err := h.svc.db.Exec(r.Context(), `
+		UPDATE routes
+		SET upstream_url  = $1,
+		    upstream_urls = $2
+		WHERE id = $3
+	`, req.UpstreamURLs[0], req.UpstreamURLs, id)
+	if err != nil {
+		http.Error(w, "failed to update upstreams", http.StatusInternalServerError)
+		return
+	}
+
+	if result.RowsAffected() == 0 {
+		http.Error(w, "route not found", http.StatusNotFound)
+		return
+	}
+
+	if err := h.svc.reloadRouteTable(r.Context()); err != nil {
+		http.Error(w, "upstreams updated but reload failed",
+			http.StatusInternalServerError)
+		return
+	}
+
+	h.svc.log.Info("route upstreams updated",
+		slog.String("route_id", id),
+		slog.Int("upstream_count", len(req.UpstreamURLs)),
+	)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"status":        "updated",
+		"upstream_urls": req.UpstreamURLs,
+	})
+}

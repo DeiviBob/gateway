@@ -137,6 +137,8 @@ func main() {
 	adminRouter.Get("/gateway/apikeys", regHandler.ListAPIKeys)
 	adminRouter.Delete("/gateway/apikeys/{id}", regHandler.RevokeAPIKey)
 	adminRouter.Patch("/gateway/routes/{id}/weight", regHandler.UpdateWeight)
+	adminRouter.Patch("/gateway/routes/{id}/rate-limit", regHandler.UpdateRateLimit)
+	adminRouter.Put("/gateway/routes/{id}/upstreams", regHandler.UpdateUpstreams)
 
 	adminServer := &http.Server{
 		Addr:        ":9090",
