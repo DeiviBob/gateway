@@ -1,0 +1,704 @@
+openapi: 3.1.0
+
+info:
+  title: API Gateway — Admin API
+  version: 4.0.0
+  description: |
+    Admin API on port **9090** — internal use only.
+
+    ## Authentication
+    All endpoints require `Authorization: Bearer <ADMIN_TOKEN>` **except `/healthz`**.
+    ```bash
+    openssl rand -hex 32   # generate token
+    curl http://localhost:9090/gateway/routes \
+      -H "Authorization: Bearer <ADMIN_TOKEN>"
+    ```
+
+    ## What's new in v4.0
+    - `PATCH /gateway/routes/:id/weight` — canary weight control
+    - `PATCH /gateway/routes/:id/rate-limit` — rate limit control
+    - `PUT /gateway/routes/:id/upstreams` — multiple upstream instances
+    - WebSocket proxying (automatic, no config needed)
+    - `health_fail_threshold` in RegistrationRequest
+
+    ## Proxy auth types
+    | `auth_type` | Used for |
+    |---|---|
+    | `jwt` | End users via your auth server |
+    | `apikey` | B2B partners, M2M, scripts (Redis-cached) |
+    | `none` | Public endpoints |
+    | other | 401 fail-closed |
+
+servers:
+  - url: http://localhost:9090
+    description: Local development
+  - url: http://gateway:9090
+    description: Internal Docker network
+
+security:
+  - BearerToken: []
+
+tags:
+  - name: Registration
+  - name: Routes
+  - name: API Keys
+  - name: Operations
+
+paths:
+
+  /gateway/register:
+    post:
+      tags: [Registration]
+      operationId: registerService
+      summary: Register or update a service
+      description: |
+        Registers or updates a service (matched by `name`).
+        Always sets `is_active = true` — reactivates deactivated services.
+        `auto_discover: true` fetches `/openapi.json` and replaces all routes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegistrationRequest'
+            examples:
+              full:
+                value:
+                  name: order-service
+                  upstream_url: http://order-svc:4000
+                  public_prefix: /api/v1/orders
+                  version: 2.1.0
+                  auto_discover: true
+                  health_fail_threshold: 3
+                  cb_max_failures: 5
+                  cb_cooldown_seconds: 30
+      responses:
+        '201':
+          description: Registered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /gateway/services/{name}:
+    delete:
+      tags: [Registration]
+      operationId: deregisterService
+      summary: Permanently delete a service
+      description: Deletes service and all routes (ON DELETE CASCADE). Route table rebuilt immediately.
+      parameters:
+        - $ref: '#/components/parameters/ServiceName'
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /gateway/services/{name}/deactivate:
+    post:
+      tags: [Registration]
+      operationId: deactivateService
+      summary: Soft-disable a service
+      description: |
+        Sets `is_active = false`. Routes removed from memory immediately.
+        Config retained in DB. Re-registration reactivates instantly.
+        The health poller also triggers deactivation after `health_fail_threshold` consecutive failures.
+      parameters:
+        - $ref: '#/components/parameters/ServiceName'
+      responses:
+        '200':
+          description: Deactivated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /gateway/routes:
+    get:
+      tags: [Routes]
+      operationId: listRoutes
+      summary: List all active routes
+      description: Snapshot of routes in the in-memory route table. Ordered by path length descending.
+      responses:
+        '200':
+          description: Active routes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Route'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /gateway/routes/{id}/weight:
+    patch:
+      tags: [Routes]
+      operationId: updateRouteWeight
+      summary: Update canary routing weight
+      description: |
+        Updates the route's weight for canary traffic distribution.
+        Multiple routes matching the same path are selected proportionally.
+        `weight=0` removes the route from rotation without deregistration (safe rollback).
+        Triggers immediate route table reload.
+      parameters:
+        - $ref: '#/components/parameters/RouteId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateWeightRequest'
+            examples:
+              canary_10:
+                summary: Send 10% of traffic
+                value:
+                  weight: 10
+              rollback:
+                summary: Instant rollback — remove from rotation
+                value:
+                  weight: 0
+              full_traffic:
+                summary: All traffic to this route
+                value:
+                  weight: 100
+      responses:
+        '200':
+          description: Weight updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpdateWeightResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /gateway/routes/{id}/rate-limit:
+    patch:
+      tags: [Routes]
+      operationId: updateRouteRateLimit
+      summary: Update route rate limit
+      description: |
+        Updates the route's rate limit in requests per minute.
+        `rate_limit_rpm=0` disables rate limiting for this route.
+        Triggers immediate route table reload.
+      parameters:
+        - $ref: '#/components/parameters/RouteId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateRateLimitRequest'
+            examples:
+              enable:
+                value:
+                  rate_limit_rpm: 60
+              disable:
+                value:
+                  rate_limit_rpm: 0
+      responses:
+        '200':
+          description: Rate limit updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpdateRateLimitResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /gateway/routes/{id}/upstreams:
+    put:
+      tags: [Routes]
+      operationId: updateRouteUpstreams
+      summary: Set upstream instances for load balancing
+      description: |
+        Replaces the upstream instance list for a route.
+        Traffic is distributed across all instances using stateless round-robin
+        (`time.Now().UnixNano() % len(upstream_urls)`).
+        The first URL becomes the primary `upstream_url` for backwards compatibility.
+        Triggers immediate route table reload.
+
+        **Limitations:**
+        - WebSocket connections go to one upstream for their full lifetime
+        - No health-aware selection at the instance level
+        - No sticky sessions
+      parameters:
+        - $ref: '#/components/parameters/RouteId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateUpstreamsRequest'
+            examples:
+              three_instances:
+                summary: Three instances
+                value:
+                  upstream_urls:
+                    - http://svc-1:3000
+                    - http://svc-2:3000
+                    - http://svc-3:3000
+              single:
+                summary: Revert to single upstream
+                value:
+                  upstream_urls:
+                    - http://svc:3000
+      responses:
+        '200':
+          description: Upstreams updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpdateUpstreamsResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /gateway/apikeys:
+    post:
+      tags: [API Keys]
+      operationId: createAPIKey
+      summary: Create a new API key
+      description: |
+        Generates a 256-bit random key prefixed with `gw_`.
+        Stores SHA-256 hash only — raw key **never** persisted.
+        Returns raw key **once**. Store immediately in a secret manager.
+
+        Validation per request:
+        1. Hash `X-API-Key` with SHA-256
+        2. Redis cache lookup (`apikey:{hash}`) — hit: ~0.3ms
+        3. Cache miss: PostgreSQL lookup + write Redis (TTL 60s): ~2ms
+
+        Revocation: immediate Redis DEL + DB update.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAPIKeyRequest'
+      responses:
+        '201':
+          description: Key created. Store immediately.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateAPIKeyResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+    get:
+      tags: [API Keys]
+      operationId: listAPIKeys
+      summary: List all API keys
+      description: Returns key metadata. Raw key and hash never included.
+      responses:
+        '200':
+          description: Key list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/APIKeyRecord'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /gateway/apikeys/{id}:
+    delete:
+      tags: [API Keys]
+      operationId: revokeAPIKey
+      summary: Revoke an API key
+      description: Sets `is_active = false` AND deletes Redis cache entry immediately. Next request with this key → 401.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /healthz:
+    get:
+      tags: [Operations]
+      operationId: healthCheck
+      summary: Gateway health check
+      description: Returns 200 when gateway is accepting connections. **No authentication required.**
+      security: []
+      responses:
+        '200':
+          description: Healthy
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: OK
+
+  /metrics:
+    get:
+      tags: [Operations]
+      operationId: prometheusMetrics
+      summary: Prometheus metrics
+      description: |
+        Prometheus exposition format. Scrape every 15s.
+
+        **Metrics:** `gateway_requests_total`, `gateway_request_duration_ms`,
+        `gateway_upstream_errors_total`, `gateway_circuit_breaker_state`, `gateway_active_routes`
+
+        **Key queries:**
+        ```promql
+        rate(gateway_requests_total[1m])
+        histogram_quantile(0.99, rate(gateway_request_duration_ms_bucket[5m]))
+        gateway_circuit_breaker_state == 1
+        sum by (upstream) (rate(gateway_requests_total[5m]))
+        ```
+      responses:
+        '200':
+          description: Prometheus exposition format
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+components:
+
+  securitySchemes:
+    BearerToken:
+      type: http
+      scheme: bearer
+      description: Static admin token. Generate with `openssl rand -hex 32`.
+
+  parameters:
+    ServiceName:
+      name: name
+      in: path
+      required: true
+      schema:
+        type: string
+        example: order-service
+
+    RouteId:
+      name: id
+      in: path
+      required: true
+      description: Route UUID from GET /gateway/routes
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Missing or invalid Authorization header
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    TooLarge:
+      description: Request body exceeds MAX_BODY_BYTES
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    InternalError:
+      description: Internal server error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+
+    RegistrationRequest:
+      type: object
+      required: [name, upstream_url, public_prefix, version]
+      properties:
+        name:
+          type: string
+          example: order-service
+        upstream_url:
+          type: string
+          format: uri
+          description: Use `host.docker.internal` when gateway runs in Docker and service is on host.
+          example: http://order-svc:4000
+        public_prefix:
+          type: string
+          example: /api/v1/orders
+        version:
+          type: string
+          example: 2.1.0
+        auto_discover:
+          type: boolean
+          default: false
+          description: Fetch `/openapi.json` and derive routes from `x-gateway-*` fields.
+        health_fail_threshold:
+          type: integer
+          minimum: 1
+          default: 3
+          description: Consecutive health check failures before deactivation. At 30s interval, default=3 means up to 90s detection time.
+        cb_max_failures:
+          type: integer
+          minimum: 1
+          default: 5
+        cb_cooldown_seconds:
+          type: integer
+          minimum: 5
+          default: 30
+
+    UpdateWeightRequest:
+      type: object
+      required: [weight]
+      properties:
+        weight:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Canary routing weight. 0 = remove from rotation without deregistration.
+
+    UpdateWeightResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          example: updated
+        weight:
+          type: integer
+          example: 10
+
+    UpdateRateLimitRequest:
+      type: object
+      required: [rate_limit_rpm]
+      properties:
+        rate_limit_rpm:
+          type: integer
+          minimum: 0
+          description: Max requests per minute. 0 = disabled.
+
+    UpdateRateLimitResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          example: updated
+        rate_limit_rpm:
+          type: integer
+          example: 60
+
+    UpdateUpstreamsRequest:
+      type: object
+      required: [upstream_urls]
+      properties:
+        upstream_urls:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            format: uri
+          description: All upstream instances. Traffic distributed via stateless round-robin.
+          example:
+            - http://svc-1:3000
+            - http://svc-2:3000
+
+    UpdateUpstreamsResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          example: updated
+        upstream_urls:
+          type: array
+          items:
+            type: string
+
+    CreateAPIKeyRequest:
+      type: object
+      required: [name, service_id, scopes]
+      properties:
+        name:
+          type: string
+          description: Human label. Appears in logs as `apikey:{name}`.
+          example: partner-acme
+        service_id:
+          type: string
+          format: uuid
+          description: Parent service UUID from GET /gateway/routes (ServiceID field).
+        scopes:
+          type: array
+          items:
+            type: string
+          example: [read:orders, read:reports]
+
+    CreateAPIKeyResponse:
+      type: object
+      properties:
+        key:
+          type: string
+          description: Raw key prefixed with `gw_`. Store immediately — never shown again.
+          example: gw_a1b2c3d4e5f6
+        warning:
+          type: string
+          example: Store this key now. It will never be shown again.
+
+    APIKeyRecord:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        is_active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    Route:
+      type: object
+      properties:
+        ID:
+          type: string
+          format: uuid
+        ServiceID:
+          type: string
+          format: uuid
+        ServiceName:
+          type: string
+        PathPattern:
+          type: string
+          example: /api/v1/orders/{id}
+        UpstreamURL:
+          type: string
+          description: Primary upstream (first in UpstreamURLs list).
+        UpstreamURLs:
+          type: array
+          items:
+            type: string
+          description: All upstream instances. Traffic distributed via round-robin.
+        AllowedMethods:
+          type: array
+          items:
+            type: string
+          description: Empty = all methods allowed.
+        StripPrefix:
+          type: boolean
+        Auth:
+          $ref: '#/components/schemas/AuthConfig'
+        Filters:
+          type: array
+          items:
+            $ref: '#/components/schemas/FilterConfig'
+        Weight:
+          type: integer
+          minimum: 0
+          description: Canary routing weight. 0 = not in rotation.
+        RateLimitRPM:
+          type: integer
+          description: 0 = disabled.
+        TimeoutMs:
+          type: integer
+        RetryCount:
+          type: integer
+        CBMaxFailures:
+          type: integer
+        CBCooldownSeconds:
+          type: integer
+        HealthFailThreshold:
+          type: integer
+
+    AuthConfig:
+      type: object
+      properties:
+        Type:
+          type: string
+          enum: [none, jwt, apikey]
+        Scopes:
+          type: array
+          items:
+            type: string
+
+    FilterConfig:
+      type: object
+      properties:
+        Name:
+          type: string
+          description: |
+            `AddRequestHeader`, `RemoveRequestHeader`, `InjectUserHeaders`
+        Args:
+          type: object
+          additionalProperties:
+            type: string
+
+    StatusResponse:
+      type: object
+      properties:
+        status:
+          type: string
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+
+# OpenAPI extension fields for microservice specs
+x-gateway-extensions:
+  description: |
+    Place on operations in your microservice's OpenAPI spec.
+    Read during auto-discovery (auto_discover: true).
+  example: |
+    paths:
+      /orders:
+        get:
+          x-gateway-auth: jwt
+          x-gateway-scopes: [read:orders]
+          x-gateway-rate-limit: 60
+          x-gateway-timeout: 3000
+          x-gateway-filters:
+            - name: InjectUserHeaders
+      /reports:
+        get:
+          x-gateway-auth: apikey
+          x-gateway-scopes: [read:reports]
+      /health:
+        get:
+          x-gateway-auth: none
